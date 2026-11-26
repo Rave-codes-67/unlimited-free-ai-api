@@ -1,12 +1,15 @@
+import asyncio
 import os
 
 import requests
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from openai import OpenAI
+from openai import AsyncOpenAI
 
 load_dotenv()
+
+PROVIDER_TIMEOUT = 8.0
 
 
 def build_prompt(context: str, history: str, prompt: str) -> str:
@@ -63,16 +66,7 @@ async def use_gemini(prompt: str, system_prompt: str) -> str:
     return response.text or ""
 
 
-async def use_cloudflare(prompt: str, system_prompt: str) -> str:
-    account_id = os.getenv("CLOUDFLARE_ACC_ID")
-    api_token = os.getenv("CLOUDFLARE_API_TOKEN")
-    if not account_id or not api_token:
-        raise RuntimeError("Cloudflare credentials are missing")
-
-    url = (
-        f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
-        "/ai/run/@cf/meta/llama-3.1-8b-instruct"
-    )
+def _cloudflare_sync(url: str, api_token: str, prompt: str, system_prompt: str) -> str:
     response = requests.post(
         url,
         headers={
@@ -86,11 +80,23 @@ async def use_cloudflare(prompt: str, system_prompt: str) -> str:
             ],
             "max_tokens": 1500,
         },
-        timeout=60,
+        timeout=PROVIDER_TIMEOUT,
     )
     response.raise_for_status()
-    data = response.json()
-    return data["result"]["response"]
+    return response.json()["result"]["response"]
+
+
+async def use_cloudflare(prompt: str, system_prompt: str) -> str:
+    account_id = os.getenv("CLOUDFLARE_ACC_ID")
+    api_token = os.getenv("CLOUDFLARE_API_TOKEN")
+    if not account_id or not api_token:
+        raise RuntimeError("Cloudflare credentials are missing")
+
+    url = (
+        f"https://cloudflare.com{account_id}"
+        "/ai/run/@cf/meta/llama-3.1-8b-instruct"
+    )
+    return await asyncio.to_thread(_cloudflare_sync, url, api_token, prompt, system_prompt)
 
 
 async def use_qwen(prompt: str, system_prompt: str) -> str:
@@ -98,18 +104,19 @@ async def use_qwen(prompt: str, system_prompt: str) -> str:
     if not api_key:
         raise RuntimeError("ORCA_ROUTER_API_KEY is not configured")
 
-    client = OpenAI(
+    client = AsyncOpenAI(
         base_url="https://api.orcarouter.ai/v1",
         api_key=api_key,
+        timeout=PROVIDER_TIMEOUT,
     )
-    response = client.chat.completions.create(
+    response = await client.chat.completions.create(
         model="qwen/qwen3.8-27b-free",
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ],
     )
-    return response.choices[0].message.content
+    return response.choices[0].message.content or ""
 
 
 async def use_groq(prompt: str, system_prompt: str) -> str:
@@ -117,18 +124,19 @@ async def use_groq(prompt: str, system_prompt: str) -> str:
     if not api_key:
         raise RuntimeError("GROQ_API_KEY is not configured")
 
-    client = OpenAI(
+    client = AsyncOpenAI(
         base_url="https://api.groq.com/openai/v1",
         api_key=api_key,
+        timeout=PROVIDER_TIMEOUT,
     )
-    response = client.chat.completions.create(
+    response = await client.chat.completions.create(
         model="llama-3.3-70b-versatile",
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ],
     )
-    return response.choices[0].message.content
+    return response.choices[0].message.content or ""
 
 
 async def use_random(prompt: str, system_prompt: str) -> str:
@@ -136,26 +144,27 @@ async def use_random(prompt: str, system_prompt: str) -> str:
     if not api_key:
         raise RuntimeError("LLM7IO_API_KEY is not configured")
 
-    client = OpenAI(
-        base_url="https://api.llm7.io/v1",
+    client = AsyncOpenAI(
+        base_url="https://llm7.io",
         api_key=api_key,
+        timeout=PROVIDER_TIMEOUT,
     )
-    response = client.chat.completions.create(
+    response = await client.chat.completions.create(
         model="default",
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ],
     )
-    return response.choices[0].message.content
+    return response.choices[0].message.content or ""
 
 
 def get_provider_order():
     return [
+        ("groq", use_groq),
         ("gemini", use_gemini),
         ("cloudflare", use_cloudflare),
         ("qwen", use_qwen),
-        ("groq", use_groq),
         ("random", use_random),
         ("mock", _mock_provider),
     ]
@@ -173,10 +182,13 @@ async def generate_ai_response(
 
     for provider_name, provider_func in get_provider_order():
         try:
-            response = await provider_func(final_prompt, system_prompt)
+            response = await asyncio.wait_for(
+                provider_func(final_prompt, system_prompt),
+                timeout=PROVIDER_TIMEOUT,
+            )
             if response and response.strip():
                 return {"provider": provider_name, "response": response.strip()}
-        except Exception as exc:  # pragma: no cover - provider/network failure handling
+        except Exception as exc:
             last_error = exc
             print(f"{provider_name.title()} failed: {exc}")
 
@@ -187,4 +199,3 @@ async def generate_ai_response(
         "provider": "mock",
         "response": "Sorry, I couldn't get a response from the configured AI providers.",
     }
-            
